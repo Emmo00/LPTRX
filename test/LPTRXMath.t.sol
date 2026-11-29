@@ -40,7 +40,7 @@ contract LPTRXMathTest is Test {
     function test_moreCollateralGivesNarrowerRange() public view {
         LPTRXMath.RangeParams memory rp = _rp(true);
         (int24 lo1, int24 hi1, bool f1,) = LPTRXMath.solveRange(rp, 0, 0.21e18, 6931, 0.005e18);
-        (int24 lo2, int24 hi2, bool f2,) = LPTRXMath.solveRange(rp, 0, 0.40e18, 6931, 0.005e18);
+        (int24 lo2, int24 hi2, bool f2,) = LPTRXMath.solveRange(rp, 0, 0.4e18, 6931, 0.005e18);
         assertTrue(f1);
         assertTrue(f2);
         assertLe(hi2 - lo2, hi1 - lo1);

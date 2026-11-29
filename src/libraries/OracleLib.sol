@@ -136,11 +136,7 @@ library OracleLib {
     // ------------------------------------------------------------- internals
 
     /// @dev Cumulative tick at `target`, which lies inside the buffer's history or after it.
-    function _cumAt(Oracle storage o, State memory s, uint16 oldestIdx, uint32 target)
-        private
-        view
-        returns (int56)
-    {
+    function _cumAt(Oracle storage o, State memory s, uint16 oldestIdx, uint32 target) private view returns (int56) {
         Obs memory newest = o.obs[s.head];
         if (target >= newest.ts) {
             return newest.cum + int56(newest.tick) * int56(uint56(target - newest.ts));

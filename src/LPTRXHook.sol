@@ -160,7 +160,9 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
         uint256 returnPayout,
         uint256 tip
     );
-    event EpochStarted(uint256 indexed epochId, int24 tickLower, int24 tickUpper, uint256 rate, uint256 fixedSide, uint256 returnSide);
+    event EpochStarted(
+        uint256 indexed epochId, int24 tickLower, int24 tickUpper, uint256 rate, uint256 fixedSide, uint256 returnSide
+    );
     event DepositRequested(Side indexed side, address indexed user, uint256 indexed batch, uint256 assets);
     event RedeemRequested(Side indexed side, address indexed user, uint256 indexed batch, uint256 shares);
 
@@ -259,9 +261,7 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
         NUM_IS_1 = c.numeraireIsToken1;
         address numeraire = c.numeraireIsToken1 ? Currency.unwrap(c.currency1) : Currency.unwrap(c.currency0);
         NUMERAIRE = numeraire;
-        POOL_ID = PoolId.unwrap(
-            PoolKey(c.currency0, c.currency1, c.fee, c.tickSpacing, IHooks(address(this))).toId()
-        );
+        POOL_ID = PoolId.unwrap(PoolKey(c.currency0, c.currency1, c.fee, c.tickSpacing, IHooks(address(this))).toId());
 
         EPOCH_LEN = c.epochLength;
         TWAP_WINDOW = c.twapWindow;
@@ -780,9 +780,7 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
     /// @dev Add (delta > 0) or remove (delta < 0) liquidity on the vault position and settle the deltas.
     function _modify(int24 tl, int24 tu, int256 delta) internal returns (BalanceDelta fees) {
         (, fees) = poolManager.modifyLiquidity(
-            _key(),
-            ModifyLiquidityParams({tickLower: tl, tickUpper: tu, liquidityDelta: delta, salt: bytes32(0)}),
-            ""
+            _key(), ModifyLiquidityParams({tickLower: tl, tickUpper: tu, liquidityDelta: delta, salt: bytes32(0)}), ""
         );
         _resolve();
     }

@@ -18,7 +18,7 @@ contract LPTRXMathTest is Test {
     // ------------------------------------------------------------------ lambda
 
     /// Full-range IL fraction at a 4x move is 1 - 2*sqrt(4)/(1+4) = 20%.
-    function test_fullRangeLambdaAt4x() public view {
+    function test_fullRangeLambdaAt4x() public pure {
         LPTRXMath.RangeParams memory rp = _rp(true);
         int24 mn = TickMath.minUsableTick(60);
         int24 mx = TickMath.maxUsableTick(60);
@@ -27,7 +27,7 @@ contract LPTRXMathTest is Test {
     }
 
     /// The numeraire orientation must not change lambda for a centered range.
-    function test_lambdaSymmetricAcrossNumeraire() public view {
+    function test_lambdaSymmetricAcrossNumeraire() public pure {
         int24 mn = TickMath.minUsableTick(60);
         int24 mx = TickMath.maxUsableTick(60);
         uint256 a = LPTRXMath.lambda(_rp(true), mn, mx, 0, 13863);
@@ -37,7 +37,7 @@ contract LPTRXMathTest is Test {
 
     // ------------------------------------------------------------------ ranges
 
-    function test_moreCollateralGivesNarrowerRange() public view {
+    function test_moreCollateralGivesNarrowerRange() public pure {
         LPTRXMath.RangeParams memory rp = _rp(true);
         (int24 lo1, int24 hi1, bool f1,) = LPTRXMath.solveRange(rp, 0, 0.21e18, 6931, 0.005e18);
         (int24 lo2, int24 hi2, bool f2,) = LPTRXMath.solveRange(rp, 0, 0.4e18, 6931, 0.005e18);
@@ -48,7 +48,7 @@ contract LPTRXMathTest is Test {
         assertGe(hi2 - lo2, 2000);
     }
 
-    function test_infeasibleWhenCollateralBelowHardLimit() public view {
+    function test_infeasibleWhenCollateralBelowHardLimit() public pure {
         (,, bool feasible, uint256 s0) = LPTRXMath.solveRange(_rp(true), 0, 0.05e18, 6931, 0.005e18);
         assertFalse(feasible);
         assertGt(s0, 0.05e18);
@@ -77,7 +77,7 @@ contract LPTRXMathTest is Test {
         vm.warp(1_100);
         oracle.record(500);
         oracle.record(10); // same timestamp: replaces the tick, not a new interval
-        assertEq(int256(oracle.s.count), 2);
+        assertEq(uint256(oracle.s.count), 2);
         assertEq(int256(oracle.newestTick()), 10);
         assertEq(uint256(oracle.s.sumSq), 100); // (10 - 0)^2
     }

@@ -19,18 +19,38 @@ nothing here has been compiled, tested or deployed. Expect to fix a few compile 
 
 ## Setup
 
+Dependencies (all official, installed as git submodules): `Uniswap/v4-core`, `Uniswap/v4-periphery`
+(`BaseHook`, `LiquidityAmounts`), `Vectorized/solady`, `foundry-rs/forge-std`.
+
 ```bash
+git init   # skip if already a git repo; forge install needs one
 forge install Uniswap/v4-core Uniswap/v4-periphery Vectorized/solady foundry-rs/forge-std
+git submodule update --init --recursive
+ls lib/v4-periphery/src/utils/BaseHook.sol   # must exist
 forge build
 forge test
 forge build --sizes   # the hook is large: check it is under 24,576 bytes
 ```
 
-Target the v4-core / v4-periphery versions where `SwapParams` and `ModifyLiquidityParams` live in
-`types/PoolOperation.sol` and `BaseHook` lives at `v4-periphery/src/utils/BaseHook.sol`. If your versions
-differ, adjust those imports. Copy any extra remappings your v4-periphery checkout needs from the v4-template.
+`remappings.txt` must contain exactly:
+
+```
+@uniswap/v4-core/=lib/v4-core/
+@uniswap/v4-periphery/=lib/v4-periphery/
+solady/=lib/solady/src/
+forge-std/=lib/forge-std/src/
+```
+
+The code assumes a `v4-core` where `SwapParams` and `ModifyLiquidityParams` live in `types/PoolOperation.sol`
+(current `v4-periphery` imports them from there too, so keep the two repos at matching versions).
 
 ## Deployment
+
+**Linked libraries.** `LPTRXMath` and `OracleLib` have public functions, so they are deployed as separate
+contracts and linked into the hook (this is what keeps the hook under the 24,576-byte limit). `forge test` and
+`forge script` link them automatically. For a manual deploy, deploy both libraries first and pass them with
+`--libraries`. The hook's init code embeds the library addresses, so mine the CREATE2 salt with the linked
+init code, not the unlinked artifact.
 
 The hook address must encode its permission bits: `AFTER_INITIALIZE_FLAG | AFTER_SWAP_FLAG`. Mine a CREATE2
 salt with `HookMiner`, deploy with a `Config`, then initialize the pool with `hooks = <hook address>` and the

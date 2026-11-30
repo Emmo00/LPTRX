@@ -13,6 +13,9 @@ import {FixedPointMathLib} from "solady/utils/FixedPointMathLib.sol";
 ///      kept as running sums over the buffer so every update is O(1). The oldest observation's own
 ///      interval is excluded (its predecessor has been evicted), so the sums always cover exactly
 ///      the intervals between observations that are still in the buffer.
+/// @dev The read/write entry points are `public`, so this library is deployed separately and linked
+///      into the hook (delegatecall on the hook's own storage). That keeps its bytecode out of the hook,
+///      which is otherwise over the 24,576-byte contract size limit.
 library OracleLib {
     uint16 internal constant CAP = 256;
 
@@ -43,7 +46,7 @@ library OracleLib {
 
     // ---------------------------------------------------------------- write
 
-    function record(Oracle storage o, int24 tick) internal {
+    function record(Oracle storage o, int24 tick) public {
         State memory s = o.s;
         uint32 ts = uint32(block.timestamp);
 
@@ -99,7 +102,7 @@ library OracleLib {
     // ----------------------------------------------------------------- read
 
     /// @notice Mean tick over the last `window` seconds (clamped to the available history).
-    function twapTick(Oracle storage o, uint32 nowTs, uint32 window) internal view returns (int24) {
+    function twapTick(Oracle storage o, uint32 nowTs, uint32 window) public view returns (int24) {
         State memory s = o.s;
         Obs memory newest = o.obs[s.head];
         uint16 oldestIdx = s.count == CAP ? (s.head + 1) % CAP : 0;
@@ -120,7 +123,7 @@ library OracleLib {
 
     /// @notice Annualized volatility (WAD). Returns `seed` until at least `minTime` seconds of
     ///         intervals are in the buffer.
-    function sigmaAnnual(Oracle storage o, uint256 seed, uint256 minTime) internal view returns (uint256) {
+    function sigmaAnnual(Oracle storage o, uint256 seed, uint256 minTime) public view returns (uint256) {
         State memory s = o.s;
         if (s.sumDt == 0 || s.sumDt < minTime) return seed;
         // variance per second in WAD: sumSq * ln^2 / sumDt  (ln^2 in WAD = LN^2 / 1e18)
@@ -129,7 +132,7 @@ library OracleLib {
         return FixedPointMathLib.sqrtWad(varAnnual);
     }
 
-    function newestTick(Oracle storage o) internal view returns (int24) {
+    function newestTick(Oracle storage o) public view returns (int24) {
         return o.obs[o.s.head].tick;
     }
 

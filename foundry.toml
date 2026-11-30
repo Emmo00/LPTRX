@@ -9,3 +9,6 @@ via_ir = true
 optimizer = true
 optimizer_runs = 200
 bytecode_hash = "none"
+
+[lint]
+exclude_lints = ["unsafe-typecast", "block-timestamp"]

@@ -4,7 +4,7 @@ pragma solidity ^0.8.26;
 import {FullMath} from "@uniswap/v4-core/src/libraries/FullMath.sol";
 import {FixedPoint96} from "@uniswap/v4-core/src/libraries/FixedPoint96.sol";
 import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
-import {LiquidityAmounts} from "@uniswap/v4-periphery/src/libraries/LiquidityAmounts.sol";
+import {SqrtPriceMath} from "@uniswap/v4-core/src/libraries/SqrtPriceMath.sol";
 import {FixedPointMathLib} from "solady/utils/FixedPointMathLib.sol";
 
 /// @notice Pure math for LPTRX: position valuation, IL fraction (lambda), stress ranges, the
@@ -16,6 +16,9 @@ import {FixedPointMathLib} from "solady/utils/FixedPointMathLib.sol";
 ///    searched in P-space (symmetric around the TWAP) and mapped to pool ticks at the edge.
 ///  - Liquidity L is invariant under price inversion, so lambda is computed with a reference L.
 ///  - All values are in numeraire units; ratios are WAD.
+/// @dev `solveRange`, `hardLimit`, `rebalanceSwap`, `stressTicks` and `amountsForLiquidity` are `public`, so
+///      they live in a separately deployed, linked library instead of being inlined into the hook.
+///      The remaining helpers are `internal` and are inlined where used.
 library LPTRXMath {
     uint256 internal constant WAD = 1e18;
     uint256 internal constant YEAR = 365 days;
@@ -29,6 +32,27 @@ library LPTRXMath {
         bool numIs1; // numeraire is currency1
         uint256 bMin; // minimum half-width in log price, WAD
         uint256 sFloor; // WAD
+    }
+
+    // ------------------------------------------------------ liquidity amounts
+
+    /// @notice Token amounts held by `liquidity` over [sqrtA, sqrtB] at price `sqrtP` (rounded down).
+    /// @dev Built on v4-core's SqrtPriceMath. The periphery LiquidityAmounts library only exposes the
+    ///      amounts -> liquidity direction, so this is the inverse.
+    function amountsForLiquidity(uint160 sqrtP, uint160 sqrtA, uint160 sqrtB, uint128 liquidity)
+        public
+        pure
+        returns (uint256 amount0, uint256 amount1)
+    {
+        if (sqrtA > sqrtB) (sqrtA, sqrtB) = (sqrtB, sqrtA);
+        if (sqrtP <= sqrtA) {
+            amount0 = SqrtPriceMath.getAmount0Delta(sqrtA, sqrtB, liquidity, false);
+        } else if (sqrtP < sqrtB) {
+            amount0 = SqrtPriceMath.getAmount0Delta(sqrtP, sqrtB, liquidity, false);
+            amount1 = SqrtPriceMath.getAmount1Delta(sqrtA, sqrtP, liquidity, false);
+        } else {
+            amount1 = SqrtPriceMath.getAmount1Delta(sqrtA, sqrtB, liquidity, false);
+        }
     }
 
     // ------------------------------------------------------------ valuation
@@ -82,7 +106,7 @@ library LPTRXMath {
     }
 
     /// @notice Stress move in ticks: z * sigma * sqrt(T_stress) / ln(1.0001), capped at MAX_TICK.
-    function stressTicks(uint256 z, uint256 sigma, uint256 tStressWad) internal pure returns (uint256 t) {
+    function stressTicks(uint256 z, uint256 sigma, uint256 tStressWad) public pure returns (uint256 t) {
         uint256 sqrtT = FixedPointMathLib.sqrtWad(tStressWad);
         uint256 d = FixedPointMathLib.mulWad(FixedPointMathLib.mulWad(z, sigma), sqrtT);
         t = d / LN_TICK_WAD;
@@ -103,7 +127,7 @@ library LPTRXMath {
         uint160 sA = TickMath.getSqrtPriceAtTick(tl);
         uint160 sB = TickMath.getSqrtPriceAtTick(tu);
         uint160 sM = TickMath.getSqrtPriceAtTick(poolTick(centerP, rp.numIs1));
-        (uint256 x0, uint256 y0) = LiquidityAmounts.getAmountsForLiquidity(sM, sA, sB, L_REF);
+        (uint256 x0, uint256 y0) = amountsForLiquidity(sM, sA, sB, L_REF);
 
         uint256 down = _lambdaAt(rp.numIs1, int256(centerP) - int256(sTicks), sA, sB, x0, y0);
         uint256 up = _lambdaAt(rp.numIs1, int256(centerP) + int256(sTicks), sA, sB, x0, y0);
@@ -119,7 +143,7 @@ library LPTRXMath {
         if (stressP < TickMath.MIN_TICK) stressP = TickMath.MIN_TICK;
         int24 pt = numIs1 ? int24(stressP) : int24(-stressP);
         uint160 sS = TickMath.getSqrtPriceAtTick(pt);
-        (uint256 xs, uint256 ys) = LiquidityAmounts.getAmountsForLiquidity(sS, sA, sB, L_REF);
+        (uint256 xs, uint256 ys) = amountsForLiquidity(sS, sA, sB, L_REF);
         uint256 v = value(xs, ys, sS, numIs1);
         uint256 h = value(x0, y0, sS, numIs1);
         return h > v ? FullMath.mulDiv(h - v, WAD, h) : 0;
@@ -155,7 +179,7 @@ library LPTRXMath {
 
     /// @notice s_0: the collateral requirement under full range (the hard limit).
     function hardLimit(RangeParams memory rp, int24 centerP, uint256 sTicks, uint256 cMaxDt)
-        internal
+        public
         pure
         returns (uint256)
     {
@@ -167,7 +191,7 @@ library LPTRXMath {
     ///         search over spacing steps. If even full range fails (s_R < s_0), returns full range
     ///         with feasible = false.
     function solveRange(RangeParams memory rp, int24 centerP, uint256 sR, uint256 sTicks, uint256 cMaxDt)
-        internal
+        public
         pure
         returns (int24 loP, int24 hiP, bool feasible, uint256 s0)
     {
@@ -195,11 +219,11 @@ library LPTRXMath {
     /// @notice Exact-input swap that moves holdings (h0, h1) toward the split the target range wants
     ///         at the TWAP price. Returns amountIn = 0 when nothing needs to move.
     function rebalanceSwap(uint256 h0, uint256 h1, uint160 sM, uint160 sA, uint160 sB, bool numIs1)
-        internal
+        public
         pure
         returns (bool zeroForOne, uint256 amountIn)
     {
-        (uint256 t0, uint256 t1) = LiquidityAmounts.getAmountsForLiquidity(sM, sA, sB, L_REF);
+        (uint256 t0, uint256 t1) = amountsForLiquidity(sM, sA, sB, L_REF);
         uint256 tTot = value(t0, t1, sM, numIs1);
         if (tTot == 0) return (false, 0);
         uint256 wv = value(h0, h1, sM, numIs1);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
-import {BaseHook} from "@uniswap/v4-periphery/src/utils/BaseHook.sol";
+import {BaseHook} from "@uniswap/v4-hooks-public/src/base/BaseHook.sol";
 import {Hooks} from "@uniswap/v4-core/src/libraries/Hooks.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {IHooks} from "@uniswap/v4-core/src/interfaces/IHooks.sol";
@@ -148,6 +148,7 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
     error NotProcessed();
     error NothingToClaim();
     error InvalidConfig();
+    error Overflow();
 
     // ---------------------------------------------------------------- events
 
@@ -157,13 +158,9 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
         uint256 holdValue,
         uint256 fixedLeg,
         uint256 returnPayout,
-        uint256 fixedPayout,
-        uint256 tip,
-        address keeper
+        uint256 tip
     );
-    event EpochStarted(
-        uint256 indexed epochId, int24 tickLower, int24 tickUpper, uint256 rate, uint256 fixedSide, uint256 returnSide
-    );
+    event EpochStarted(uint256 indexed epochId, int24 tickLower, int24 tickUpper, uint256 rate, uint256 fixedSide, uint256 returnSide);
     event DepositRequested(Side indexed side, address indexed user, uint256 indexed batch, uint256 assets);
     event RedeemRequested(Side indexed side, address indexed user, uint256 indexed batch, uint256 shares);
 
@@ -216,7 +213,7 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
 
     OracleLib.Oracle internal oracle;
     Epoch public epoch;
-    Guard public guard;
+    Guard internal guard;
     uint256 public fixedIndex; // I_t, cumulative c * dt / year (WAD)
     uint256 public epochId;
     uint64 public lastSettle;
@@ -225,14 +222,14 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
     bool public fixedBlocked;
 
     uint256[2] public nav; // side NAV in numeraire as of the last settlement
-    uint256[2] public unminted; // shares owed to claimants but not yet minted
-    uint256[2] public redeemQueued; // shares burned and waiting for the next settlement
+    uint256[2] internal unminted; // shares owed to claimants but not yet minted
+    uint256[2] internal redeemQueued; // shares burned and waiting for the next settlement
     uint256[2] public depositQueued; // numeraire escrowed for the next settlement
     uint256 public escrow; // numeraire held for users (queued deposits, unclaimed proceeds)
     uint256 public settleCount; // id of the batch currently collecting requests
 
-    mapping(uint256 => mapping(uint256 => DepRec)) public depRec; // side => batch
-    mapping(uint256 => mapping(uint256 => RedRec)) public redRec;
+    mapping(uint256 => mapping(uint256 => DepRec)) internal depRec; // side => batch
+    mapping(uint256 => mapping(uint256 => RedRec)) internal redRec;
     mapping(uint256 => mapping(uint256 => mapping(address => uint256))) public depReq; // side => batch => user
     mapping(uint256 => mapping(uint256 => mapping(address => uint256))) public redReq;
 
@@ -262,7 +259,9 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
         NUM_IS_1 = c.numeraireIsToken1;
         address numeraire = c.numeraireIsToken1 ? Currency.unwrap(c.currency1) : Currency.unwrap(c.currency0);
         NUMERAIRE = numeraire;
-        POOL_ID = PoolId.unwrap(PoolKey(c.currency0, c.currency1, c.fee, c.tickSpacing, IHooks(address(this))).toId());
+        POOL_ID = PoolId.unwrap(
+            PoolKey(c.currency0, c.currency1, c.fee, c.tickSpacing, IHooks(address(this))).toId()
+        );
 
         EPOCH_LEN = c.epochLength;
         TWAP_WINDOW = c.twapWindow;
@@ -502,7 +501,7 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
         Epoch memory e = epoch;
         (int24 twapTick, uint160 twapSqrt) = _twap();
 
-        uint256 tip = e.active ? _closeEpoch(e, twapSqrt, keeper) : 0;
+        uint256 tip = e.active ? _closeEpoch(e, twapSqrt) : 0;
         Params memory q = _params(twapTick);
         Plan memory p = _makePlan(q, tip);
         _execute(p, keeper, twapTick, twapSqrt);
@@ -519,7 +518,7 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
     ///          K     = D_F * (I_T - I_0)
     ///          Phi_R = max(0, s_R * H + A - K) = max(0, W - s_F * H - K)
     ///          Phi_F = W - Phi_R
-    function _closeEpoch(Epoch memory e, uint160 twapSqrt, address keeper) internal returns (uint256 tip) {
+    function _closeEpoch(Epoch memory e, uint160 twapSqrt) internal returns (uint256 tip) {
         (uint256 f0, uint256 f1) = _removePosition(e);
         (uint256 h0, uint256 h1) = _holdings();
 
@@ -548,7 +547,7 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
 
         _updateStats(int256(w) - int256(h), w0, elapsed);
         epochId++;
-        emit EpochSettled(epochId, w, h, k, phiR, w - phiR, tip, keeper);
+        emit EpochSettled(epochId, w, h, k, phiR, tip);
     }
 
     /// @dev EWMA of annualized net LP return and of its variance (drives c_max = a_bar - gamma * sigma_a).
@@ -709,7 +708,7 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
         // Fixed rate from the utilization curve: c(u) = c_max - (c_max - c_min) * u^beta
         uint256 dfMax = q.s0 >= WAD ? 0 : FullMath.mulDiv(dR, WAD - q.s0, q.s0);
         uint256 u = dfMax == 0 ? WAD : _min(WAD, FullMath.mulDiv(dF, WAD, dfMax));
-        uint256 c = q.cMax - FullMath.mulDiv(q.cMax - q.cMin, FixedPointMathLib.rpow(u, BETA, WAD), WAD);
+        uint256 c = q.cMax - FullMath.mulDiv(q.cMax - q.cMin, _powWad(u, BETA), WAD);
 
         uint256 sR = FullMath.mulDiv(dR, WAD, w0);
         (int24 loP, int24 hiP,,) = LPTRXMath.solveRange(_rp(), q.centerP, sR, q.sTicks, q.cMaxDt);
@@ -764,37 +763,28 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
         (uint160 spot,,,) = poolManager.getSlot0(PoolId.wrap(POOL_ID));
         liq = LiquidityAmounts.getLiquidityForAmounts(spot, sA, sB, h0, h1);
         liq -= liq / 1_000_000; // headroom: v4 rounds owed amounts up when adding liquidity
-        if (liq > 0) {
-            poolManager.modifyLiquidity(
-                _key(),
-                ModifyLiquidityParams({
-                    tickLower: tl, tickUpper: tu, liquidityDelta: int256(uint256(liq)), salt: bytes32(0)
-                }),
-                ""
-            );
-            _resolve();
-        }
+        if (liq > 0) _modify(tl, tu, int256(uint256(liq)));
     }
 
     // ============================================================ pool plumbing
 
     function _removePosition(Epoch memory e) internal returns (uint256 f0, uint256 f1) {
         if (e.liquidity == 0) return (0, 0);
-        (, BalanceDelta fees) = poolManager.modifyLiquidity(
-            _key(),
-            ModifyLiquidityParams({
-                tickLower: e.tickLower,
-                tickUpper: e.tickUpper,
-                liquidityDelta: -int256(uint256(e.liquidity)),
-                salt: bytes32(0)
-            }),
-            ""
-        );
-        _resolve();
+        BalanceDelta fees = _modify(e.tickLower, e.tickUpper, -int256(uint256(e.liquidity)));
         int128 a0 = fees.amount0();
         int128 a1 = fees.amount1();
         f0 = a0 > 0 ? uint256(uint128(a0)) : 0;
         f1 = a1 > 0 ? uint256(uint128(a1)) : 0;
+    }
+
+    /// @dev Add (delta > 0) or remove (delta < 0) liquidity on the vault position and settle the deltas.
+    function _modify(int24 tl, int24 tu, int256 delta) internal returns (BalanceDelta fees) {
+        (, fees) = poolManager.modifyLiquidity(
+            _key(),
+            ModifyLiquidityParams({tickLower: tl, tickUpper: tu, liquidityDelta: delta, salt: bytes32(0)}),
+            ""
+        );
+        _resolve();
     }
 
     /// @dev Exact-input swap through the pool, only when spot is within epsilon of the TWAP, with a
@@ -897,7 +887,7 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
         uint256 h = LPTRXMath.value(e.base0, e.base1, sqrtTw, NUM_IS_1);
         if (h == 0) return 0;
 
-        (uint256 p0, uint256 p1) = LiquidityAmounts.getAmountsForLiquidity(
+        (uint256 p0, uint256 p1) = LPTRXMath.amountsForLiquidity(
             sqrtTw, TickMath.getSqrtPriceAtTick(e.tickLower), TickMath.getSqrtPriceAtTick(e.tickUpper), e.liquidity
         );
         (uint256 f0, uint256 f1) = _pendingFees(e);
@@ -960,6 +950,14 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
         return shares * (nav[side] + 1) / (_vs(side) + 1);
     }
 
+    /// @dev x^n for x in WAD (x <= 1), integer n.
+    function _powWad(uint256 x, uint256 n) private pure returns (uint256 r) {
+        r = WAD;
+        for (uint256 i; i < n; ++i) {
+            r = r * x / WAD;
+        }
+    }
+
     function _min(uint256 a, uint256 b) private pure returns (uint256) {
         return a < b ? a : b;
     }
@@ -969,12 +967,12 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
     }
 
     function _u128(uint256 x) private pure returns (uint128) {
-        require(x <= type(uint128).max, "u128");
+        if (x > type(uint128).max) revert Overflow();
         return uint128(x);
     }
 
     function _u64(uint256 x) private pure returns (uint64) {
-        require(x <= type(uint64).max, "u64");
+        if (x > type(uint64).max) revert Overflow();
         return uint64(x);
     }
 }

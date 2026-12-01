@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
-import {FixedPointMathLib} from "solady/utils/FixedPointMathLib.sol";
+import { FixedPointMathLib } from "solady/utils/FixedPointMathLib.sol";
 
 /// @notice Tick observation ring buffer used for the hook's TWAP and volatility estimate.
 /// @dev One observation per timestamp: a second swap in the same block overwrites the tick of the
@@ -129,7 +129,10 @@ library OracleLib {
         // variance per second in WAD: sumSq * ln^2 / sumDt  (ln^2 in WAD = LN^2 / 1e18)
         uint256 varPerSec = (uint256(s.sumSq) * LN_TICK_WAD * LN_TICK_WAD / WAD) / s.sumDt;
         uint256 varAnnual = varPerSec * YEAR;
-        return FixedPointMathLib.sqrtWad(varAnnual);
+        uint256 sigma = FixedPointMathLib.sqrtWad(varAnnual);
+        // Spec rounds σ up.
+        if (FixedPointMathLib.mulWad(sigma, sigma) < varAnnual) sigma += 1;
+        return sigma;
     }
 
     function newestTick(Oracle storage o) public view returns (int24) {

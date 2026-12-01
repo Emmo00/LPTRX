@@ -10,5 +10,10 @@ optimizer = true
 optimizer_runs = 200
 bytecode_hash = "none"
 
+[fmt]
+line_length = 120
+tab_width = 4
+bracket_spacing = true
+
 [lint]
 exclude_lints = ["unsafe-typecast", "block-timestamp"]

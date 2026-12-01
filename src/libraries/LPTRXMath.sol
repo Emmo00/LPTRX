@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
-import {FullMath} from "@uniswap/v4-core/src/libraries/FullMath.sol";
-import {FixedPoint96} from "@uniswap/v4-core/src/libraries/FixedPoint96.sol";
-import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
-import {SqrtPriceMath} from "@uniswap/v4-core/src/libraries/SqrtPriceMath.sol";
-import {FixedPointMathLib} from "solady/utils/FixedPointMathLib.sol";
+import { FullMath } from "@uniswap/v4-core/src/libraries/FullMath.sol";
+import { FixedPoint96 } from "@uniswap/v4-core/src/libraries/FixedPoint96.sol";
+import { TickMath } from "@uniswap/v4-core/src/libraries/TickMath.sol";
+import { SqrtPriceMath } from "@uniswap/v4-core/src/libraries/SqrtPriceMath.sol";
+import { FixedPointMathLib } from "solady/utils/FixedPointMathLib.sol";
 
 /// @notice Pure math for LPTRX: position valuation, IL fraction (lambda), stress ranges, the
 ///         range rule (Section 7) and rebalancing swap sizing (Section 8).
@@ -100,59 +100,152 @@ library LPTRXMath {
         return int24(c);
     }
 
-    /// @notice Number of ticks for a log-price distance d (WAD).
+    /// @notice Number of ticks for a log-price distance d (WAD), rounded up.
     function ticksFor(uint256 d) internal pure returns (uint256) {
-        return d / LN_TICK_WAD;
+        return _ceilDiv(d, LN_TICK_WAD);
     }
 
-    /// @notice Stress move in ticks: z * sigma * sqrt(T_stress) / ln(1.0001), capped at MAX_TICK.
-    function stressTicks(uint256 z, uint256 sigma, uint256 tStressWad) public pure returns (uint256 t) {
-        uint256 sqrtT = FixedPointMathLib.sqrtWad(tStressWad);
+    /// @notice Stress move in ticks: z * sigma * sqrt(T) / ln(1.0001), rounded up, capped at MAX_TICK.
+    function stressTicks(uint256 z, uint256 sigma, uint256 tWad) public pure returns (uint256 t) {
+        uint256 sqrtT = FixedPointMathLib.sqrtWad(tWad);
         uint256 d = FixedPointMathLib.mulWad(FixedPointMathLib.mulWad(z, sigma), sqrtT);
-        t = d / LN_TICK_WAD;
+        t = _ceilDiv(d, LN_TICK_WAD);
         uint256 cap = uint256(uint24(TickMath.MAX_TICK));
         if (t > cap) t = cap;
+    }
+
+    /// @notice True when P-space tick `twP` is strictly outside `[pmP - half, pmP + half]`.
+    function outsideBand(int24 twP, int24 pmP, uint256 half) public pure returns (bool) {
+        int256 lo = int256(pmP) - int256(half);
+        int256 hi = int256(pmP) + int256(half);
+        return int256(twP) < lo || int256(twP) > hi;
     }
 
     // --------------------------------------------------------------- lambda
 
     /// @notice IL fraction of hold value, lambda_b(P_stress), for a candidate P-space range. Takes the
     ///         worse of the up and down stress prices. Computed exactly from V and H, not approximated.
-    function lambda(RangeParams memory rp, int24 loP, int24 hiP, int24 centerP, uint256 sTicks)
-        internal
-        pure
-        returns (uint256 worst)
-    {
-        (int24 tl, int24 tu) = poolRange(loP, hiP, rp.numIs1);
-        uint160 sA = TickMath.getSqrtPriceAtTick(tl);
-        uint160 sB = TickMath.getSqrtPriceAtTick(tu);
-        uint160 sM = TickMath.getSqrtPriceAtTick(poolTick(centerP, rp.numIs1));
-        (uint256 x0, uint256 y0) = amountsForLiquidity(sM, sA, sB, L_REF);
-
-        uint256 down = _lambdaAt(rp.numIs1, int256(centerP) - int256(sTicks), sA, sB, x0, y0);
-        uint256 up = _lambdaAt(rp.numIs1, int256(centerP) + int256(sTicks), sA, sB, x0, y0);
-        worst = down > up ? down : up;
+    /// @notice Worst-side IL fraction (rounded up) plus hold value at the center and at that stress price.
+    ///         `hPm / hStress` is the scale-free stand-in for `W_ref / H_stress` on this candidate book.
+    /// @dev Memory pointer so `lambda` does not keep every sqrt and amount on the stack (coverage has no via-IR).
+    struct Book {
+        bool numIs1;
+        uint160 sA;
+        uint160 sB;
+        uint160 sM;
+        uint256 x0;
+        uint256 y0;
     }
 
-    function _lambdaAt(bool numIs1, int256 stressP, uint160 sA, uint160 sB, uint256 x0, uint256 y0)
-        private
+    function lambda(RangeParams memory rp, int24 loP, int24 hiP, int24 centerP, uint256 sTicks)
+        public
+        pure
+        returns (uint256 worst, uint256 hPm, uint256 hStress)
+    {
+        return _lambda(loadBook(rp, loP, hiP, centerP), centerP, sTicks);
+    }
+
+    function loadBook(RangeParams memory rp, int24 loP, int24 hiP, int24 centerP) public pure returns (Book memory b) {
+        b.numIs1 = rp.numIs1;
+        (int24 tl, int24 tu) = poolRange(loP, hiP, rp.numIs1);
+        b.sA = TickMath.getSqrtPriceAtTick(tl);
+        b.sB = TickMath.getSqrtPriceAtTick(tu);
+        b.sM = TickMath.getSqrtPriceAtTick(poolTick(centerP, rp.numIs1));
+        (b.x0, b.y0) = amountsForLiquidity(b.sM, b.sA, b.sB, L_REF);
+    }
+
+    function _lambda(Book memory b, int24 centerP, uint256 sTicks)
+        public
+        pure
+        returns (uint256 worst, uint256 hPm, uint256 hStress)
+    {
+        hPm = value(b.x0, b.y0, b.sM, b.numIs1);
+        (worst, hStress) = worseSide(b, centerP, sTicks);
+    }
+
+    function worseSide(Book memory b, int24 centerP, uint256 sTicks)
+        public
+        pure
+        returns (uint256 worst, uint256 hStress)
+    {
+        (uint256 down, uint256 hDown) = lambdaAt(b, int256(centerP) - int256(sTicks));
+        (uint256 up, uint256 hUp) = lambdaAt(b, int256(centerP) + int256(sTicks));
+        if (down > up || (down == up && hDown < hUp)) return (down, hDown);
+        return (up, hUp);
+    }
+
+    function lambdaAt(Book memory b, int256 stressP) public pure returns (uint256 lam, uint256 h) {
+        if (stressP > TickMath.MAX_TICK) stressP = TickMath.MAX_TICK;
+        if (stressP < TickMath.MIN_TICK) stressP = TickMath.MIN_TICK;
+        uint160 sS = TickMath.getSqrtPriceAtTick(b.numIs1 ? int24(stressP) : int24(-stressP));
+        h = value(b.x0, b.y0, sS, b.numIs1);
+        lam = _lamFromV(h, curveAt(sS, b.sA, b.sB, b.numIs1));
+    }
+
+    function curveAt(uint160 sS, uint160 sA, uint160 sB, bool numIs1) public pure returns (uint256) {
+        (uint256 xs, uint256 ys) = amountsForLiquidity(sS, sA, sB, L_REF);
+        return value(xs, ys, sS, numIs1);
+    }
+
+    function _lamFromV(uint256 h, uint256 v) public pure returns (uint256) {
+        return h > v ? FullMath.mulDivRoundingUp(h - v, WAD, h) : 0;
+    }
+
+    /// @notice k_stress = c_max * s_F * (hPm / hStress) * T, rounded up. Zero when the stress hold is zero.
+    function kStress(uint256 cMax, uint256 sF, uint256 hPm, uint256 hStress, uint256 tWad)
+        public
         pure
         returns (uint256)
     {
-        if (stressP > TickMath.MAX_TICK) stressP = TickMath.MAX_TICK;
-        if (stressP < TickMath.MIN_TICK) stressP = TickMath.MIN_TICK;
-        int24 pt = numIs1 ? int24(stressP) : int24(-stressP);
-        uint160 sS = TickMath.getSqrtPriceAtTick(pt);
-        (uint256 xs, uint256 ys) = amountsForLiquidity(sS, sA, sB, L_REF);
-        uint256 v = value(xs, ys, sS, numIs1);
-        uint256 h = value(x0, y0, sS, numIs1);
-        return h > v ? FullMath.mulDiv(h - v, WAD, h) : 0;
+        if (cMax == 0 || sF == 0 || hPm == 0 || hStress == 0 || tWad == 0) return 0;
+        uint256 a = FullMath.mulDivRoundingUp(cMax, sF, WAD);
+        uint256 b = FullMath.mulDivRoundingUp(a, hPm, hStress);
+        return FullMath.mulDivRoundingUp(b, tWad, WAD);
     }
 
-    /// @notice s_min = max(s_floor, lambda + c_max * dt)
-    function sMin(RangeParams memory rp, uint256 lam, uint256 cMaxDt) internal pure returns (uint256) {
-        uint256 s = lam + cMaxDt;
+    /// @notice s_min = max(s_floor, lambda + k_stress)
+    function sMin(RangeParams memory rp, uint256 lam, uint256 k) internal pure returns (uint256) {
+        uint256 s = lam + k;
         return s > rp.sFloor ? s : rp.sFloor;
+    }
+
+    function _requirement(
+        RangeParams memory rp,
+        int24 lo,
+        int24 hi,
+        int24 centerP,
+        uint256 sTicks,
+        uint256 cMax,
+        uint256 sF,
+        uint256 tWad
+    ) public pure returns (uint256) {
+        (uint256 lam, uint256 hPm, uint256 hStress) = lambda(rp, lo, hi, centerP, sTicks);
+        return sMin(rp, lam, kStress(cMax, sF, hPm, hStress, tWad));
+    }
+
+    /// @notice Marked claims. While Return equity is positive, Fixed receives s_F * H + K and nothing above it.
+    function claims(uint256 w, uint256 h, uint256 dF, uint256 dR, uint256 k)
+        public
+        pure
+        returns (uint256 phiR, uint256 phiF)
+    {
+        uint256 w0 = dF + dR;
+        if (w0 == 0) return (0, w);
+        uint256 holdF = FullMath.mulDiv(dF, h, w0);
+        phiR = w > holdF + k ? w - holdF - k : 0;
+        phiF = w - phiR;
+    }
+
+    /// @notice One EWMA step. `d` is the residual versus the previous mean. Variance is (1-w)*v + w*d^2.
+    function ewma(int256 aBarPrev, uint256 vPrev, int256 aN, uint256 w)
+        public
+        pure
+        returns (int256 aBarNext, uint256 vNext)
+    {
+        int256 diff = aN - aBarPrev;
+        aBarNext = aBarPrev + diff * int256(w) / int256(WAD);
+        uint256 d2 = uint256(diff * diff / int256(WAD));
+        vNext = FullMath.mulDiv(WAD - w, vPrev, WAD) + FullMath.mulDiv(w, d2, WAD);
     }
 
     // --------------------------------------------------------------- ranges
@@ -178,40 +271,68 @@ library LPTRXMath {
     }
 
     /// @notice s_0: the collateral requirement under full range (the hard limit).
-    function hardLimit(RangeParams memory rp, int24 centerP, uint256 sTicks, uint256 cMaxDt)
+    function hardLimit(RangeParams memory rp, int24 centerP, uint256 sTicks, uint256 cMax, uint256 sF, uint256 tWad)
         public
         pure
         returns (uint256)
     {
         (int24 lo, int24 hi) = candidate(rp, centerP, fullN(rp, centerP));
-        return sMin(rp, lambda(rp, lo, hi, centerP, sTicks), cMaxDt);
+        return _requirement(rp, lo, hi, centerP, sTicks, cMax, sF, tWad);
     }
 
     /// @notice Range rule: the smallest half-width b >= b_min such that s_R >= s_min(b), by binary
     ///         search over spacing steps. If even full range fails (s_R < s_0), returns full range
-    ///         with feasible = false.
-    function solveRange(RangeParams memory rp, int24 centerP, uint256 sR, uint256 sTicks, uint256 cMaxDt)
-        public
-        pure
-        returns (int24 loP, int24 hiP, bool feasible, uint256 s0)
-    {
+    ///         with feasible = false. s_min includes k_stress, not c_max * dt alone.
+    function solveRange(
+        RangeParams memory rp,
+        int24 centerP,
+        uint256 sR,
+        uint256 sTicks,
+        uint256 cMax,
+        uint256 sF,
+        uint256 tWad
+    ) public pure returns (int24 loP, int24 hiP, bool feasible, uint256 s0) {
         uint256 nFull = fullN(rp, centerP);
         (loP, hiP) = candidate(rp, centerP, nFull);
-        s0 = sMin(rp, lambda(rp, loP, hiP, centerP, sTicks), cMaxDt);
+        s0 = _requirement(rp, loP, hiP, centerP, sTicks, cMax, sF, tWad);
         if (sR < s0) return (loP, hiP, false, s0);
+        (loP, hiP) = candidate(rp, centerP, _tightestN(rp, centerP, sR, sTicks, cMax, sF, tWad, nFull));
+        feasible = true;
+    }
 
-        uint256 lo = _ceilDiv(ticksFor(rp.bMin), uint256(int256(rp.spacing)));
+    function _tightestN(
+        RangeParams memory rp,
+        int24 centerP,
+        uint256 sR,
+        uint256 sTicks,
+        uint256 cMax,
+        uint256 sF,
+        uint256 tWad,
+        uint256 nFull
+    ) public pure returns (uint256 lo) {
+        lo = _ceilDiv(ticksFor(rp.bMin), uint256(int256(rp.spacing)));
         if (lo == 0) lo = 1;
         if (lo > nFull) lo = nFull;
         uint256 hi = nFull;
         while (lo < hi) {
             uint256 mid = (lo + hi) / 2;
-            (int24 a, int24 b) = candidate(rp, centerP, mid);
-            if (sR >= sMin(rp, lambda(rp, a, b, centerP, sTicks), cMaxDt)) hi = mid;
+            if (_covers(rp, centerP, mid, sR, sTicks, cMax, sF, tWad)) hi = mid;
             else lo = mid + 1;
         }
-        (loP, hiP) = candidate(rp, centerP, lo);
-        feasible = true;
+    }
+
+    function _covers(
+        RangeParams memory rp,
+        int24 centerP,
+        uint256 n,
+        uint256 sR,
+        uint256 sTicks,
+        uint256 cMax,
+        uint256 sF,
+        uint256 tWad
+    ) public pure returns (bool) {
+        (int24 a, int24 b) = candidate(rp, centerP, n);
+        return sR >= _requirement(rp, a, b, centerP, sTicks, cMax, sF, tWad);
     }
 
     // ------------------------------------------------------------ rebalance

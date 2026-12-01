@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
-import {ERC20} from "solady/tokens/ERC20.sol";
+import { ERC20 } from "solady/tokens/ERC20.sol";
 
 interface ILPTRXVault {
     function navOf(uint256 side) external view returns (uint256);
     function virtualSupplyOf(uint256 side) external view returns (uint256);
 }
 
-/// @notice Share token for one side of the LPTRX vault (ERC-4626-style views, ERC-7540-style
-///         async deposits and redemptions handled by the hook).
+/// @notice Share token for one side of the LPTRX vault. Async deposits and redemptions are handled
+///         by the hook. This is not ERC-7540 and not synchronous ERC-4626. `convertToAssets` and
+///         `convertToShares` report last-boundary NAV only.
 /// @dev Only the hook can mint or burn. Forced ("cure") redemptions of the Fixed Side are paid
 ///      through a per-share accumulator so every holder gets their pro rata cut without iteration:
 ///      `owed` is settled on every balance change, and the hook pays it out on `claimCure()`.

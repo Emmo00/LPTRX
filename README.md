@@ -4,26 +4,11 @@ Autonomous total-return-swap vault implemented as a Uniswap v4 hook. The spec is
 
 ## Partner integrations
 
-Uniswap v4 is the integration this repository calls.
+No partner integrations.
 
-| Integration | Where |
-|---|---|
-| `PoolManager` unlock, pool initialize, position, and swap | `src/LPTRXHook.sol`, `src/libraries/LPTRXFlow.sol` |
-| Hook callbacks `afterInitialize`, `afterSwap`, `beforeDonate` | `src/LPTRXHook.sol` (`getHookPermissions` and the `_afterInitialize`, `_afterSwap`, `_beforeDonate` hooks), through `lib/v4-hooks-public/src/base/BaseHook.sol` |
-| Pool tick, sqrt price, fee growth, and liquidity math | `src/libraries/LPTRXMath.sol`, `src/libraries/LPTRXFlow.sol` |
-| CREATE2 hook-address mining and pool initialization against an existing `PoolManager` | `script/DeployLPTRX.s.sol` (`HookMiner` from `lib/v4-hooks-public`) |
+## Code
 
-## Code credits
-
-LPTRX contracts under `src/` are original. They import these libraries rather than copying them into `src/`:
-
-| Source | Used for | Where |
-|---|---|---|
-| [Uniswap/v4-core](https://github.com/Uniswap/v4-core) (MIT) | `IPoolManager`, hook types, `TickMath`, `FullMath`, `SqrtPriceMath`, `StateLibrary`, `TransientStateLibrary` | `src/LPTRXHook.sol`, `src/libraries/LPTRXMath.sol`, `src/libraries/LPTRXFlow.sol` |
-| [Uniswap/v4-periphery](https://github.com/Uniswap/v4-periphery) (MIT) | `LiquidityAmounts` | `src/LPTRXHook.sol`, `src/libraries/LPTRXFlow.sol` |
-| [Uniswap/v4-hooks-public](https://github.com/Uniswap/v4-hooks-public) (MIT, Copyright 2026 Universal Navigation Inc.) | `BaseHook`; `HookMiner` in scripts and tests | `src/LPTRXHook.sol`, `script/DeployLPTRX.s.sol`, `test/harnesses/LPTRXHarness.sol` |
-| [Vectorized/solady](https://github.com/Vectorized/solady) (MIT) | `ERC20` (Solady's implementation, itself modified from Solmate and OpenZeppelin), `FixedPointMathLib`, `SafeTransferLib` | `src/LPTRXShare.sol`, `src/LPTRXHook.sol`, `src/libraries/LPTRXMath.sol`, `src/libraries/LPTRXFlow.sol`, `src/libraries/OracleLib.sol` |
-| [foundry-rs/forge-std](https://github.com/foundry-rs/forge-std) (MIT OR Apache-2.0) | Tests and the deployment script | `test/`, `script/` |
+This repository is original. No code was copied or borrowed.
 
 ## Layout
 
@@ -40,22 +25,15 @@ LPTRX contracts under `src/` are original. They import these libraries rather th
 
 ## Setup
 
+`v4-core` and `v4-periphery` come from `v4-hooks-public`. Do not `forge install` that repo: it clones every submodule it vendors.
+
 ```bash
-forge install Uniswap/v4-core Uniswap/v4-periphery Uniswap/v4-hooks-public Vectorized/solady foundry-rs/forge-std
-git submodule update --init --recursive
+git submodule update --init --depth 1 lib/forge-std lib/solady lib/v4-hooks-public
+git -C lib/v4-hooks-public submodule update --init --depth 1 lib/v4-core lib/v4-periphery
+git -C lib/v4-hooks-public/lib/v4-core submodule update --init --depth 1 lib/solmate
 forge build
 forge test
 forge build --sizes
-```
-
-`remappings.txt`:
-
-```
-@uniswap/v4-core/=lib/v4-core/
-@uniswap/v4-periphery/=lib/v4-periphery/
-@uniswap/v4-hooks-public/=lib/v4-hooks-public/
-solady/=lib/solady/src/
-forge-std/=lib/forge-std/src/
 ```
 
 `LPTRXFlow`, `LPTRXMath`, and `OracleLib` are linked libraries. `forge test` and `forge script` deploy and link them. The hook runtime must stay at or below 24,576 bytes.

@@ -1,6 +1,6 @@
 # LPTRX
 
-Autonomous total-return-swap vault implemented as a Uniswap v4 hook. The spec is `whitepaper.md` (Draft v0.5). The hook has no owner, curator, or pause.
+Autonomous total-return-swap vault implemented as a Uniswap v4 hook. The protocol specification is [`whitepaper.md`](./whitepaper.md) (Draft v0.5). The hook has no owner, curator, or pause.
 
 ## Partner integrations
 
@@ -14,6 +14,7 @@ This repository is original. No code was copied or borrowed.
 
 | Path | Role |
 |---|---|
+| [`whitepaper.md`](./whitepaper.md) | Protocol specification (Draft v0.5) |
 | `src/LPTRXHook.sol` | Hook: queues, escrow, settlement entry, permissions |
 | `src/LPTRXShare.sol` | Fixed and Return share tokens |
 | `src/libraries/LPTRXFlow.sol` | Settlement, range mint, collateral checks (linked library) |

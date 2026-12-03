@@ -26,46 +26,83 @@ import { LPTRXMath } from "./libraries/LPTRXMath.sol";
 import { OracleLib } from "./libraries/OracleLib.sol";
 import { LPTRXFlow, Epoch, Guard, DepRec, RedRec, Vault } from "./libraries/LPTRXFlow.sol";
 
+/// @notice Minimal ERC-20 surface used for numeraire balance and decimals reads.
 interface IERC20Min {
-    function balanceOf(address) external view returns (uint256);
+    /// @notice Token balance of `account`.
+    /// @param account Address to query.
+    /// @return Token balance.
+    function balanceOf(address account) external view returns (uint256);
+
+    /// @notice Token decimal places.
+    /// @return Number of decimals.
     function decimals() external view returns (uint8);
 }
 
 /// @notice Deployment-time constants. Every field is immutable in the hook; there is no setter.
+/// @dev See `whitepaper.md` (Draft v0.5) for economic meaning of the risk parameters.
 struct Config {
+    /// @notice Pool currency0 (must be strictly less than currency1 as addresses).
     Currency currency0;
+    /// @notice Pool currency1.
     Currency currency1;
+    /// @notice Uniswap v4 pool LP fee tier.
     uint24 fee;
+    /// @notice Pool tick spacing.
     int24 tickSpacing;
+    /// @notice True if the vault's unit of account (numeraire) is currency1; else currency0.
     bool numeraireIsToken1;
-    uint32 epochLength; // max epoch length, seconds (delta t)
-    uint32 dtMinObs; // floor for annualizing a_n, seconds (0 = no floor)
-    uint32 twapWindow; // seconds
-    uint32 cooldown; // seconds; blocks only a max-epoch settlement
-    uint32 keeperDelay; // unused by v0.5 T_stress (kept so older configs still decode)
-    uint32 blockTime; // seconds per block (converts N_check to time for T_stress)
-    uint32 nCheck; // blocks between throttled collateral checks
-    uint256 z; // stress multiplier, WAD
-    uint256 bMin; // minimum half-width in log price, WAD
-    uint256 sFloor; // WAD
-    uint256 beta; // utilization-curve exponent (integer, > 1)
-    uint256 gamma; // risk aversion, WAD
-    uint256 ewmaW; // EWMA weight, WAD
-    uint256 tipFeeShare; // tau_f, WAD
-    uint256 tipMaxShare; // tau_max, WAD of vault value
-    uint256 tipGasRebate; // g, numeraire units
-    uint256 epsilon; // swap deviation bound vs TWAP, WAD
-    uint256 maxSlippage; // recentering swap slippage bound, WAD
-    uint256 cMinFallback; // WAD annual, used when the rate source is unset or fails
-    int256 aBarSeed; // a_bar_0, WAD annual
-    uint256 sigmaASeed; // initial std dev of epoch returns, WAD annual
-    uint256 sigmaSeed; // volatility used until the oracle has history, WAD annual
-    uint256 depositCap; // total numeraire cap (0 = none)
-    IRateSource rateSource; // optional
+    /// @notice Maximum epoch length in seconds (Δt_max).
+    uint32 epochLength;
+    /// @notice Floor on elapsed time when annualizing the fees−IL residual a_n, in seconds (0 = no floor).
+    uint32 dtMinObs;
+    /// @notice TWAP lookback window in seconds.
+    uint32 twapWindow;
+    /// @notice Cooldown after a boundary, in seconds; applies only to max-epoch-length settlements.
+    uint32 cooldown;
+    /// @notice Unused by v0.5 T_stress; retained so older configs still ABI-decode.
+    uint32 keeperDelay;
+    /// @notice Assumed seconds per block; converts N_check into time inside T_stress.
+    uint32 blockTime;
+    /// @notice Blocks between throttled live-collateral (s_live vs s_0) checks in afterSwap.
+    uint32 nCheck;
+    /// @notice Stress multiplier z: number of volatility standard deviations in the stress move (WAD).
+    uint256 z;
+    /// @notice Minimum half-width of the LP range in log-price space (WAD).
+    uint256 bMin;
+    /// @notice Floor on the Return-side collateral requirement s_min / s_0 (WAD share of hold value).
+    uint256 sFloor;
+    /// @notice Exponent β on the utilization coupon curve c(u) (integer, must be > 1).
+    uint256 beta;
+    /// @notice Risk-aversion γ used in c_max = max(c_min, a_bar − γ·σ_a) (WAD).
+    uint256 gamma;
+    /// @notice EWMA weight w when updating a_bar and variance of epoch residuals (WAD).
+    uint256 ewmaW;
+    /// @notice Keeper tip share of realized fee value, τ_f (WAD).
+    uint256 tipFeeShare;
+    /// @notice Cap on keeper tip as a share of gross vault value, τ_max (WAD).
+    uint256 tipMaxShare;
+    /// @notice Floor on keeper tip in numeraire units, g (gas rebate).
+    uint256 tipGasRebate;
+    /// @notice Max spot-vs-TWAP log-price deviation before a rebalance/liquidation swap is skipped (WAD).
+    uint256 epsilon;
+    /// @notice Extra slippage allowed beyond ε for recentering / cash swaps (WAD log-price).
+    uint256 maxSlippage;
+    /// @notice Fallback minimum coupon c_min when the rate source is unset or fails (WAD annual).
+    uint256 cMinFallback;
+    /// @notice Seed for the EWMA mean of annualized fees−IL residuals, a_bar_0 (WAD annual).
+    int256 aBarSeed;
+    /// @notice Seed standard deviation of epoch residuals used to initialize variance (WAD annual).
+    uint256 sigmaASeed;
+    /// @notice Seed price volatility σ used until the oracle has enough history (WAD annual).
+    uint256 sigmaSeed;
+    /// @notice Cap on total marked NAV plus queued deposits in numeraire (0 = uncapped).
+    uint256 depositCap;
+    /// @notice Optional on-chain reference-rate adapter for c_min; address(0) uses cMinFallback only.
+    IRateSource rateSource;
 }
 
 /// @title LPTRX: an autonomous total return swap vault for Uniswap v4
-/// @notice See the accompanying spec (Draft v0.5). No owner, no admin key, no pause.
+/// @notice See [`whitepaper.md`](../whitepaper.md) (Draft v0.5). No owner, no admin key, no pause.
 contract LPTRXHook is BaseHook, IUnlockCallback {
     using PoolIdLibrary for PoolKey;
     using StateLibrary for IPoolManager;
@@ -74,6 +111,7 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
 
     // ------------------------------------------------------------------ types
 
+    /// @notice Which economic side a deposit or redeem request targets.
     enum Side {
         Fixed,
         Return
@@ -111,65 +149,110 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
 
     // ------------------------------------------------------------- constants
 
+    /// @notice Fixed-point scale (1e18).
     uint256 internal constant WAD = 1e18;
+    /// @notice Seconds in a 365-day year (annualization base).
     uint256 internal constant YEAR = 365 days;
+    /// @notice ln(1.0001) in WAD; converts log-price distances to Uniswap ticks.
     uint256 internal constant LN_TICK_WAD = 99_995_000_333_308;
+    /// @notice Side index for the Fixed Side.
     uint256 internal constant FIX = 0;
+    /// @notice Side index for the Return Side.
     uint256 internal constant RET = 1;
-    /// A reference rate above this is treated as a failed read (50% a year).
+    /// @notice Reference rates above this (50% a year, WAD) are treated as a failed oracle read.
     uint256 internal constant MAX_REF_RATE = 0.5e18;
 
     // ------------------------------------------------------------- immutables
 
+    /// @notice Pool currency0.
     Currency internal immutable CUR0;
+    /// @notice Pool currency1.
     Currency internal immutable CUR1;
+    /// @notice Pool fee tier.
     uint24 internal immutable FEE;
+    /// @notice Pool tick spacing.
     int24 internal immutable SPACING;
+    /// @notice True if numeraire is currency1.
     bool internal immutable NUM_IS_1;
+    /// @notice Address of the numeraire ERC-20.
     address internal immutable NUMERAIRE;
+    /// @notice Canonical pool id this hook will serve (any other pool reverts).
     bytes32 internal immutable POOL_ID;
 
+    /// @notice Maximum epoch length in seconds.
     uint32 internal immutable EPOCH_LEN;
+    /// @notice Floor on Δt when annualizing a_n, in seconds.
     uint32 internal immutable DT_MIN_OBS;
+    /// @notice TWAP window in seconds.
     uint32 internal immutable TWAP_WINDOW;
+    /// @notice Cooldown after settlement, in seconds (max-epoch settlements only).
     uint32 internal immutable COOLDOWN;
+    /// @notice Blocks between throttled s_live vs s_0 checks in afterSwap.
     uint32 internal immutable N_CHECK;
     /// @dev Seconds added to remaining epoch time: TWAP window + cooldown + one N_check window.
+    ///      Sized for the afterSwap-flag → keeper gap and the throttled collateral check cadence.
     uint256 internal immutable T_EXTRA;
+    /// @dev Full-epoch T_stress in WAD-years: (epochLength + T_EXTRA) / YEAR. Used at boundary sizing.
     uint256 internal immutable T_STRESS_WAD;
 
+    /// @notice Stress multiplier z (WAD).
     uint256 internal immutable Z;
+    /// @notice Minimum LP half-width in log price (WAD).
     uint256 internal immutable B_MIN;
+    /// @notice Floor on collateral requirement (WAD share).
     uint256 internal immutable S_FLOOR;
+    /// @notice Utilization-curve exponent β.
     uint256 internal immutable BETA;
+    /// @notice Risk-aversion γ for c_max (WAD).
     uint256 internal immutable GAMMA;
+    /// @notice EWMA weight for a_bar / variance (WAD).
     uint256 internal immutable EWMA_W;
+    /// @notice Keeper tip share of fee value τ_f (WAD).
     uint256 internal immutable TIP_FEE_SHARE;
+    /// @notice Keeper tip cap as share of vault value τ_max (WAD).
     uint256 internal immutable TIP_MAX_SHARE;
+    /// @notice Keeper tip floor g in numeraire units.
     uint256 internal immutable TIP_GAS_REBATE;
+    /// @notice Spot-vs-TWAP skip threshold ε (WAD log-price).
     uint256 internal immutable EPSILON;
+    /// @notice Extra swap slippage bound beyond ε (WAD log-price).
     uint256 internal immutable MAX_SLIPPAGE;
+    /// @notice Fallback c_min (WAD annual).
     uint256 internal immutable C_MIN_FALLBACK;
+    /// @notice Seed σ until the oracle has history (WAD annual).
     uint256 internal immutable SIGMA_SEED;
+    /// @notice Deposit cap in numeraire (0 = none).
     uint256 internal immutable DEPOSIT_CAP;
+    /// @notice Optional reference-rate source for c_min.
     IRateSource internal immutable RATE_SOURCE;
 
+    /// @notice ERC-20 share token for the Fixed Side.
     LPTRXShare public immutable fixedShare;
+    /// @notice ERC-20 share token for the Return Side.
     LPTRXShare public immutable returnShare;
 
     // ---------------------------------------------------------------- storage
 
+    /// @notice All mutable vault state (oracle, epoch, queues, NAVs).
     Vault internal vault;
+    /// @dev Timestamp of the last boundary; cooldown is measured from here, not from epoch.start.
     uint64 public lastSettle;
 
+    /// @notice Current epoch snapshot (empty / inactive when no LP is open).
+    /// @return The active `Epoch` struct.
     function epoch() external view returns (Epoch memory) {
         return vault.epoch;
     }
-    mapping(uint256 => mapping(uint256 => mapping(address => uint256))) public depReq; // side => batch => user
+
+    /// @notice Pending deposit assets by side, batch id (= settleCount at request), and user.
+    mapping(uint256 => mapping(uint256 => mapping(address => uint256))) public depReq;
+    /// @notice Pending redeem shares by side, batch id, and user.
     mapping(uint256 => mapping(uint256 => mapping(address => uint256))) public redReq;
 
+    /// @notice Reentrancy lock (1 = free, 2 = entered).
     uint256 private _lock = 1;
 
+    /// @notice Simple non-reentrant guard for user entry points and settlement.
     modifier nonReentrant() {
         if (_lock != 1) revert Reentrancy();
         _lock = 2;
@@ -179,6 +262,9 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
 
     // ------------------------------------------------------------ constructor
 
+    /// @notice Deploys the hook, freezes `Config`, and creates Fixed/Return share tokens.
+    /// @param pm Uniswap v4 PoolManager.
+    /// @param c Immutable deployment config (see `Config`).
     constructor(IPoolManager pm, Config memory c) BaseHook(pm) {
         if (
             Currency.unwrap(c.currency0) == address(0) || Currency.unwrap(c.currency0) >= Currency.unwrap(c.currency1)
@@ -230,9 +316,11 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
 
     // ------------------------------------------------------- hook permissions
 
+    /// @notice Declares which Uniswap v4 hook callbacks this contract implements.
     /// @dev beforeAdd/RemoveLiquidity stay off so other LPs can be rebalance counterparties. The vault
     ///      position is keyed to this contract. beforeDonate is on and reverts: a donation would be
     ///      fee growth and would inflate the swapped leg.
+    /// @return permissions Bitmask of enabled hook callbacks.
     function getHookPermissions() public pure override returns (Hooks.Permissions memory) {
         return Hooks.Permissions({
             beforeInitialize: false,
@@ -252,12 +340,20 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
         });
     }
 
+    /// @notice Records the initial tick into the oracle; reverts if the pool is not this vault's pool.
+    /// @param key Pool that was initialized.
+    /// @param tick Initial tick after initialize.
+    /// @return selector `afterInitialize` selector.
     function _afterInitialize(address, PoolKey calldata key, uint160, int24 tick) internal override returns (bytes4) {
         if (PoolId.unwrap(key.toId()) != POOL_ID) revert WrongPool();
         vault.oracle.record(tick);
         return BaseHook.afterInitialize.selector;
     }
 
+    /// @notice Records the post-swap tick and may set the early-settlement flag (range exit, stress band, or s_live < s_0).
+    /// @param key Pool that was swapped.
+    /// @return selector `afterSwap` selector.
+    /// @return delta Always 0 (hook takes no swap delta).
     function _afterSwap(address, PoolKey calldata key, SwapParams calldata, BalanceDelta, bytes calldata)
         internal
         override
@@ -274,7 +370,7 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
             LPTRXFlow.Cfg memory cfg = _cfg();
             bool flag = tw < g.trigLower || tw >= g.trigUpper || LPTRXFlow.bandBreached(cfg, vault, tw);
             bool wrote;
-            // s_live < s_0. Throttled. Not s_live < s_min(b).
+            // Live Return share s_live below full-range floor s_0. Throttled. Not s_live < s_min(b).
             if (!flag && block.number >= uint256(g.lastCheckBlock) + N_CHECK) {
                 g.lastCheckBlock = uint40(block.number);
                 flag = LPTRXFlow.collateralBreached(cfg, vault);
@@ -289,6 +385,8 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
         return (BaseHook.afterSwap.selector, 0);
     }
 
+    /// @notice Always reverts; donations would look like fee growth and inflate the swapped leg.
+    /// @return Never returns.
     function _beforeDonate(address, PoolKey calldata, uint256, uint256, bytes calldata)
         internal
         pure
@@ -301,16 +399,20 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
     // ------------------------------------------------------- user entry points
 
     /// @notice Escrow numeraire now; shares are minted at the next epoch start at that NAV.
+    /// @param side Fixed or Return.
+    /// @param assets Amount of numeraire to deposit (actual credited amount may be less for fee-on-transfer tokens).
     function requestDeposit(Side side, uint256 assets) external nonReentrant {
         if (assets == 0) revert ZeroAmount();
         uint256 s = uint256(side);
         if (s == FIX && vault.ledgers.fixedBlocked) revert FixedDepositsBlocked();
 
+        // Credit actual received amount so fee-on-transfer tokens cannot inflate the queue.
         uint256 balBefore = IERC20Min(NUMERAIRE).balanceOf(address(this));
         SafeTransferLib.safeTransferFrom(NUMERAIRE, msg.sender, address(this), assets);
         assets = IERC20Min(NUMERAIRE).balanceOf(address(this)) - balBefore;
 
         if (DEPOSIT_CAP != 0) {
+            // Cap is marked NAV + all queued deposits (escrowed), including this one.
             if (
                 vault.nav[FIX] + vault.nav[RET] + vault.depositQueued[FIX] + vault.depositQueued[RET] + assets
                     > DEPOSIT_CAP
@@ -318,6 +420,7 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
                 revert CapExceeded();
             }
         }
+        // Batch id is the current settleCount; this request cannot join a boundary in the same tx (nonReentrant).
         uint256 id = vault.ledgers.settleCount;
         vault.ledgers.escrow += assets;
         vault.depositQueued[s] += assets;
@@ -327,6 +430,9 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
     }
 
     /// @notice Burn shares now; they are redeemed at the next settlement's NAV (partial fills possible).
+    /// @dev Burned shares remain in virtual supply via `redeemQueued` so they still ride this side's Φ until the boundary.
+    /// @param side Fixed or Return.
+    /// @param shares Share amount to queue for redemption.
     function requestRedeem(Side side, uint256 shares) external nonReentrant {
         if (shares == 0) revert ZeroAmount();
         uint256 s = uint256(side);
@@ -339,6 +445,10 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
     }
 
     /// @notice After batch `id` has settled: mint the shares you are owed and refund any unfilled deposit.
+    /// @param side Fixed or Return.
+    /// @param id Batch id from `DepositRequested`.
+    /// @return sharesOut Shares minted to the caller.
+    /// @return refund Unfilled deposit returned in numeraire.
     function claimDeposit(Side side, uint256 id) external nonReentrant returns (uint256 sharesOut, uint256 refund) {
         if (id >= vault.ledgers.settleCount) revert NotProcessed();
         uint256 s = uint256(side);
@@ -347,11 +457,13 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
         delete depReq[s][id][msg.sender];
 
         DepRec memory r = vault.depRec[s][id];
+        // Pro rata of the batch fill; Fixed may be partially admitted under D_F_max.
         sharesOut = FullMath.mulDiv(a, r.sharesOut, r.requested);
         refund = FullMath.mulDiv(a, r.requested - r.filled, r.requested);
 
         if (sharesOut > 0) {
             vault.unminted[s] -= sharesOut;
+            // backdatedAcc = acc after this boundary's cure so late claimers do not miss it.
             _share(s).mint(msg.sender, sharesOut, r.accAfter);
         }
         if (refund > 0) {
@@ -361,6 +473,10 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
     }
 
     /// @notice After batch `id` has settled: collect the numeraire for filled shares and get unfilled shares back.
+    /// @param side Fixed or Return.
+    /// @param id Batch id from `RedeemRequested`.
+    /// @return assetsOut Numeraire paid for filled shares.
+    /// @return sharesBack Unfilled shares reminted to the caller.
     function claimRedeem(Side side, uint256 id) external nonReentrant returns (uint256 assetsOut, uint256 sharesBack) {
         if (id >= vault.ledgers.settleCount) revert NotProcessed();
         uint256 s = uint256(side);
@@ -374,6 +490,7 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
 
         if (sharesBack > 0) {
             vault.unminted[s] -= sharesBack;
+            // Remint at accBefore so unfilled Fixed shares still receive this boundary's cure credit.
             _share(s).mint(msg.sender, sharesBack, r.accBefore);
         }
         if (assetsOut > 0) {
@@ -383,6 +500,7 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
     }
 
     /// @notice Collect your pro rata share of Fixed Side redemptions forced by the cure ladder.
+    /// @return amount Numeraire paid from escrow.
     function claimCure() external nonReentrant returns (uint256 amount) {
         amount = fixedShare.takeOwed(msg.sender);
         if (amount == 0) revert NothingToClaim();
@@ -396,6 +514,9 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
         poolManager.unlock(abi.encode(msg.sender));
     }
 
+    /// @notice PoolManager unlock callback that runs the full boundary inside the lock.
+    /// @param data ABI-encoded keeper address (`msg.sender` of `settleAndRecenter`).
+    /// @return Empty bytes.
     function unlockCallback(bytes calldata data) external onlyPoolManager returns (bytes memory) {
         _settleAndRecenter(abi.decode(data, (address)));
         return "";
@@ -403,41 +524,59 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
 
     // ------------------------------------------------------------------ views
 
+    /// @notice Whether `settleAndRecenter` would succeed right now.
+    /// @return True if a boundary is due (bootstrap, early trigger, or max epoch + cooldown).
     function canSettle() external view returns (bool) {
         return _eligible();
     }
 
+    /// @notice Marked NAV of a side as of the last boundary (numeraire units).
+    /// @param side 0 = Fixed, 1 = Return.
+    /// @return Side NAV.
     function navOf(uint256 side) external view returns (uint256) {
         return vault.nav[side];
     }
 
+    /// @notice Virtual share supply: minted + unminted claims + queued redeems.
+    /// @param side 0 = Fixed, 1 = Return.
+    /// @return Virtual supply used for share pricing.
     function virtualSupplyOf(uint256 side) external view returns (uint256) {
         return _vs(side);
     }
 
+    /// @notice Fixed-side accrual index (WAD-scaled); grows at the frozen coupon during an active epoch.
+    /// @return Current index value.
     function fixedIndexNow() external view returns (uint256) {
         Epoch memory e = vault.epoch;
         if (!e.active) return vault.ledgers.fixedIndex;
         return e.indexStart + uint256(e.rate) * (block.timestamp - e.start) / YEAR;
     }
 
+    /// @notice Current TWAP tick over `TWAP_WINDOW`.
+    /// @return Mean pool tick.
     function twapNow() external view returns (int24) {
         return vault.oracle.twapTick(uint32(block.timestamp), TWAP_WINDOW);
     }
 
+    /// @notice Current annualized price volatility σ (WAD); seed until the oracle has enough history.
+    /// @return Annualized σ in WAD.
     function sigmaNow() external view returns (uint256) {
         return vault.oracle.sigmaAnnual(SIGMA_SEED, TWAP_WINDOW);
     }
 
     // ================================================================ settlement
 
+    /// @notice True when a boundary may run: bootstrap Return deposit, early trigger, or max epoch past cooldown.
+    /// @return Eligibility flag.
     function _eligible() internal view returns (bool) {
         Epoch memory e = vault.epoch;
+        // Bootstrap: no active epoch until a keeper can process a queued Return deposit.
         if (!e.active) return vault.depositQueued[RET] > 0;
         Guard memory g = vault.guard;
         int24 tw = vault.oracle.twapTick(uint32(block.timestamp), TWAP_WINDOW);
         LPTRXFlow.Cfg memory cfg = _cfg();
         // Range exit, frozen-mark band, and s_live < s_0 bypass the cooldown.
+        // Fresh collateral check here (unlike afterSwap, which throttles it).
         if (
             g.earlyFlag || tw < g.trigLower || tw >= g.trigUpper || LPTRXFlow.bandBreached(cfg, vault, tw)
                 || LPTRXFlow.collateralBreached(cfg, vault)
@@ -449,25 +588,36 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
         return block.timestamp >= uint256(lastSettle) + COOLDOWN;
     }
 
+    /// @notice Runs close → plan → payouts → admit → mint inside the PoolManager unlock.
+    /// @param keeper Address paid the tip (caller of `settleAndRecenter`).
     function _settleAndRecenter(address keeper) internal {
         (int24 twapTick, uint160 twapSqrt) = _twap();
 
         LPTRXFlow.boundary(_cfg(), vault, keeper, twapTick, twapSqrt);
 
         (, int24 spotTick) = _spot();
-        vault.oracle.record(spotTick); // the hook's own swaps do not trigger its callbacks
+        // Hook-initiated swaps/mints do not hit afterSwap; record the post-boundary tick explicitly.
+        vault.oracle.record(spotTick);
         lastSettle = uint64(block.timestamp);
     }
 
+    /// @notice Current pool spot sqrt price and tick.
+    /// @return sqrtP Spot sqrt price X96.
+    /// @return tick Spot tick.
     function _spot() internal view returns (uint160 sqrtP, int24 tick) {
         (sqrtP, tick,,) = poolManager.getSlot0(PoolId.wrap(POOL_ID));
     }
 
+    /// @notice TWAP tick and corresponding sqrt price used as the settlement mark.
+    /// @return t TWAP tick.
+    /// @return sqrtP Sqrt price at that tick.
     function _twap() internal view returns (int24 t, uint160 sqrtP) {
         t = vault.oracle.twapTick(uint32(block.timestamp), TWAP_WINDOW);
         sqrtP = TickMath.getSqrtPriceAtTick(t);
     }
 
+    /// @notice Packs immutables into the settlement library's config struct.
+    /// @return Memory config consumed by `LPTRXFlow`.
     function _cfg() internal view returns (LPTRXFlow.Cfg memory) {
         return LPTRXFlow.Cfg({
             pm: poolManager,
@@ -503,15 +653,25 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
         });
     }
 
+    /// @notice Share token for a side index.
+    /// @param side 0 = Fixed, 1 = Return.
+    /// @return The side's `LPTRXShare` contract.
     function _share(uint256 side) internal view returns (LPTRXShare) {
         return side == FIX ? fixedShare : returnShare;
     }
 
-    /// @dev Minted supply + shares owed to claimants + shares burned awaiting redemption.
+    /// @notice Minted supply + shares owed to claimants + shares burned awaiting redemption.
+    /// @param side 0 = Fixed, 1 = Return.
+    /// @return Virtual supply.
     function _vs(uint256 side) internal view returns (uint256) {
         return _share(side).totalSupply() + vault.unminted[side] + vault.redeemQueued[side];
     }
 
+    /// @notice Convert shares to assets at last-boundary NAV (rounds against the shareholder).
+    /// @dev +1 avoids zero-supply division and matches deposit minting.
+    /// @param side 0 = Fixed, 1 = Return.
+    /// @param shares Share amount.
+    /// @return Asset amount in numeraire.
     function _toAssets(uint256 side, uint256 shares) internal view returns (uint256) {
         return shares * (vault.nav[side] + 1) / (_vs(side) + 1);
     }

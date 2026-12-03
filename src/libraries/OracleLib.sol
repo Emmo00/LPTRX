@@ -17,35 +17,55 @@ import { FixedPointMathLib } from "solady/utils/FixedPointMathLib.sol";
 ///      into the hook (delegatecall on the hook's own storage). That keeps its bytecode out of the hook,
 ///      which is otherwise over the 24,576-byte contract size limit.
 library OracleLib {
+    /// @notice Maximum number of observations in the ring buffer.
     uint16 internal constant CAP = 256;
 
+    /// @notice Fixed-point scale (1e18).
     uint256 private constant WAD = 1e18;
+    /// @notice Seconds in a 365-day year (annualization base).
     uint256 private constant YEAR = 365 days;
-    /// ln(1.0001) * 1e18
+    /// @notice ln(1.0001) in WAD; converts tick deltas into log-price deltas.
     uint256 private constant LN_TICK_WAD = 99_995_000_333_308;
 
+    /// @notice One tick observation in the ring buffer.
     struct Obs {
+        /// @notice Block timestamp when this observation was written.
         uint32 ts;
+        /// @notice Pool tick recorded at `ts`.
         int24 tick;
-        int56 cum; // sum of tick * dt up to ts
-        uint32 dt; // seconds since the previous observation (0 for the oldest)
-        uint48 dTickSq; // (tick - previous tick)^2 (0 for the oldest)
+        /// @notice Cumulative tick·time sum up to `ts` (for TWAP).
+        int56 cum;
+        /// @notice Seconds since the previous observation (0 for the oldest entry).
+        uint32 dt;
+        /// @notice Squared tick move vs the previous observation (0 for the oldest entry).
+        uint48 dTickSq;
     }
 
+    /// @notice Ring-buffer metadata and running sums for O(1) volatility updates.
     struct State {
-        uint16 head; // index of the newest observation
+        /// @notice Index of the newest observation in `obs`.
+        uint16 head;
+        /// @notice Number of valid observations currently stored (≤ CAP).
         uint16 count;
+        /// @notice Sum of inter-observation intervals `dt` still in the buffer (seconds).
         uint64 sumDt;
+        /// @notice Sum of squared tick moves `dTickSq` still in the buffer.
         uint128 sumSq;
     }
 
+    /// @notice Full oracle storage blob held on the hook (ring buffer + state).
     struct Oracle {
+        /// @notice Buffer metadata and running variance sums.
         State s;
+        /// @notice Fixed-capacity circular observation array.
         Obs[CAP] obs;
     }
 
     // ---------------------------------------------------------------- write
 
+    /// @notice Record the current pool tick. Same-timestamp writes overwrite the newest observation.
+    /// @param o Oracle storage.
+    /// @param tick Pool tick to record.
     function record(Oracle storage o, int24 tick) public {
         State memory s = o.s;
         uint32 ts = uint32(block.timestamp);
@@ -102,6 +122,10 @@ library OracleLib {
     // ----------------------------------------------------------------- read
 
     /// @notice Mean tick over the last `window` seconds (clamped to the available history).
+    /// @param o Oracle storage.
+    /// @param nowTs Evaluation timestamp (typically `block.timestamp`).
+    /// @param window Lookback length in seconds.
+    /// @return Mean pool tick over the effective window.
     function twapTick(Oracle storage o, uint32 nowTs, uint32 window) public view returns (int24) {
         State memory s = o.s;
         Obs memory newest = o.obs[s.head];
@@ -112,6 +136,7 @@ library OracleLib {
         if (start < oldestTs) start = oldestTs;
         if (nowTs <= start) return newest.tick;
 
+        // Extrapolate the newest observation to `nowTs` so the window's open tick gap is covered.
         int56 c1 = newest.cum + int56(newest.tick) * int56(uint56(nowTs - newest.ts));
         int56 c0 = _cumAt(o, s, oldestIdx, start);
         int56 w = int56(uint56(nowTs - start));
@@ -121,8 +146,12 @@ library OracleLib {
         return int24(t);
     }
 
-    /// @notice Annualized volatility (WAD). Returns `seed` until at least `minTime` seconds of
+    /// @notice Annualized volatility σ (WAD). Returns `seed` until at least `minTime` seconds of
     ///         intervals are in the buffer.
+    /// @param o Oracle storage.
+    /// @param seed Fallback σ used before enough history exists (WAD annual).
+    /// @param minTime Minimum summed interval length (seconds) before a live estimate is used.
+    /// @return Annualized σ in WAD.
     function sigmaAnnual(Oracle storage o, uint256 seed, uint256 minTime) public view returns (uint256) {
         State memory s = o.s;
         if (s.sumDt == 0 || s.sumDt < minTime) return seed;
@@ -135,13 +164,21 @@ library OracleLib {
         return sigma;
     }
 
+    /// @notice Most recently recorded pool tick.
+    /// @param o Oracle storage.
+    /// @return Newest observation tick.
     function newestTick(Oracle storage o) public view returns (int24) {
         return o.obs[o.s.head].tick;
     }
 
     // ------------------------------------------------------------- internals
 
-    /// @dev Cumulative tick at `target`, which lies inside the buffer's history or after it.
+    /// @notice Cumulative tick·time at `target`, which lies inside the buffer's history or after it.
+    /// @param o Oracle storage.
+    /// @param s Cached oracle state.
+    /// @param oldestIdx Index of the oldest valid observation.
+    /// @param target Timestamp to evaluate the cumulative at.
+    /// @return Cumulative tick·time at `target`.
     function _cumAt(Oracle storage o, State memory s, uint16 oldestIdx, uint32 target) private view returns (int56) {
         Obs memory newest = o.obs[s.head];
         if (target >= newest.ts) {
@@ -162,6 +199,10 @@ library OracleLib {
         return a.cum + int56(a.tick) * int56(uint56(target - a.ts));
     }
 
+    /// @notice Squared tick difference `(a - b)^2` as uint48.
+    /// @param a First tick.
+    /// @param b Second tick.
+    /// @return Squared delta.
     function _sq(int24 a, int24 b) private pure returns (uint48) {
         int256 d = int256(a) - int256(b);
         return uint48(uint256(d * d));

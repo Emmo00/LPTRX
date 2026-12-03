@@ -12,9 +12,12 @@ import { Config } from "../src/LPTRXHook.sol";
 
 /// @notice Loads and checks deployment inputs. Every protocol parameter is required.
 ///         Nothing here is an audited preset: Draft v0.5 names typical ranges, and this repo does not encode them.
+/// @dev See [`whitepaper.md`](../whitepaper.md) for economic meaning of risk parameters (z, β, γ, ε, …).
 library LPTRXParams {
+    /// @notice Foundry cheatcode address.
     Vm private constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
 
+    /// @notice Fixed-point scale (1e18).
     uint256 internal constant WAD = 1e18;
 
     error ConfigRejected(string field);
@@ -28,17 +31,28 @@ library LPTRXParams {
     error TickSpacingOutOfRange(uint256 tickSpacing);
     error SqrtPriceOutOfRange(uint256 sqrtPriceX96);
 
+    /// @notice Fully resolved deployment package: env config plus derived checks.
     struct Deployment {
+        /// @notice Broadcast / ownership EOA from `DEPLOYER`.
         address deployer;
+        /// @notice Target Uniswap v4 PoolManager.
         IPoolManager poolManager;
+        /// @notice Immutable hook `Config` loaded from the environment.
         Config config;
+        /// @notice Initial pool sqrt price X96 from `SQRT_PRICE_X96`.
         uint160 sqrtPriceX96;
+        /// @notice Resolved numeraire ERC-20 address.
         address numeraire;
+        /// @notice Numeraire `decimals()` result (must match share tokens).
         uint8 numeraireDecimals;
+        /// @notice True if `RATE_SOURCE.currentRate()` returned successfully.
         bool rateSourceResponded;
+        /// @notice Value returned by the rate source when `rateSourceResponded` is true (WAD annual).
         uint256 rateSourceValue;
     }
 
+    /// @notice Read all required env vars into a `Deployment` (does not validate contracts yet).
+    /// @return d Populated deployment package.
     function load() internal view returns (Deployment memory d) {
         d.deployer = VM.envAddress("DEPLOYER");
         d.poolManager = IPoolManager(VM.envAddress("POOL_MANAGER"));
@@ -86,7 +100,9 @@ library LPTRXParams {
         (d.rateSourceResponded, d.rateSourceValue) = _readRate(address(c.rateSource));
     }
 
+    /// @notice Reject invalid config and missing on-chain contracts before broadcast.
     /// @dev Mirrors `LPTRXHook` constructor checks, then checks external contracts the constructor calls.
+    /// @param d Deployment package from `load()`.
     function validate(Deployment memory d) internal view {
         if (d.deployer == address(0)) revert ConfigRejected("DEPLOYER");
         Config memory c = d.config;
@@ -123,6 +139,8 @@ library LPTRXParams {
         }
     }
 
+    /// @notice Parse and validate `FEE` from the environment.
+    /// @return fee Pool fee tier as uint24.
     function _fee() private view returns (uint24 fee) {
         uint256 raw = VM.envUint("FEE");
         if (raw > type(uint24).max) revert FeeTooHigh(raw);
@@ -131,24 +149,36 @@ library LPTRXParams {
         if (!LPFeeLibrary.isValid(fee)) revert FeeTooHigh(raw);
     }
 
+    /// @notice Parse and validate `TICK_SPACING` from the environment.
+    /// @return spacing Pool tick spacing.
     function _tickSpacing() private view returns (int24 spacing) {
         uint256 raw = VM.envUint("TICK_SPACING");
         if (raw == 0 || raw > uint256(uint24(TickMath.MAX_TICK_SPACING))) revert TickSpacingOutOfRange(raw);
         spacing = int24(uint24(raw));
     }
 
+    /// @notice Read an env uint and require it fits in uint32.
+    /// @param key Environment variable name.
+    /// @return v Parsed uint32 value.
     function _u32(string memory key) private view returns (uint32 v) {
         uint256 raw = VM.envUint(key);
         if (raw > type(uint32).max) revert ConfigRejected(key);
         v = uint32(raw);
     }
 
+    /// @notice Read ERC-20 `decimals()` for the numeraire.
+    /// @param numeraire Token address.
+    /// @return Token decimals.
     function _decimals(address numeraire) private view returns (uint8) {
         (bool ok, bytes memory data) = numeraire.staticcall(abi.encodeWithSignature("decimals()"));
         if (!ok || data.length < 32) revert NumeraireDecimalsFailed(numeraire);
         return abi.decode(data, (uint8));
     }
 
+    /// @notice Best-effort `currentRate()` probe (does not revert on failure).
+    /// @param rateSource Optional rate adapter; address(0) returns (false, 0).
+    /// @return ok True if a uint256 was returned.
+    /// @return value Decoded annual rate in WAD when `ok`.
     function _readRate(address rateSource) private view returns (bool ok, uint256 value) {
         if (rateSource == address(0)) return (false, 0);
         bytes memory data;

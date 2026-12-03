@@ -25,8 +25,9 @@ contract DeployLPTRX is Script {
     using PoolIdLibrary for PoolKey;
     using StateLibrary for IPoolManager;
 
-    /// @dev Forge sends `new {salt}` through this canonical factory. The hook address is mined for it, not for the EOA.
+    /// @notice Canonical CREATE2 deployer Forge uses for `new {salt}`; hook address is mined for this, not the EOA.
     address public constant CREATE2_DEPLOYER = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
+    /// @notice Required hook permission bits encoded in the mined address.
     uint160 public constant HOOK_FLAGS =
         uint160(Hooks.AFTER_INITIALIZE_FLAG | Hooks.AFTER_SWAP_FLAG | Hooks.BEFORE_DONATE_FLAG);
 
@@ -38,10 +39,19 @@ contract DeployLPTRX is Script {
     error PoolTickMismatch(int24 expected, int24 actual);
     error UnexpectedInitialState();
 
+    /// @notice Load env config and deploy a vault on the configured PoolManager.
+    /// @return hookAddr Deployed `LPTRXHook` address.
+    /// @return fixedShare Fixed-side share token.
+    /// @return returnShare Return-side share token.
     function run() external returns (address hookAddr, address fixedShare, address returnShare) {
         return deploy(LPTRXParams.load());
     }
 
+    /// @notice Mine CREATE2 salt, deploy the hook, initialize the pool, then verify and record artifacts.
+    /// @param d Validated deployment package from `LPTRXParams`.
+    /// @return hookAddr Deployed `LPTRXHook` address.
+    /// @return fixedShare Fixed-side share token.
+    /// @return returnShare Return-side share token.
     function deploy(LPTRXParams.Deployment memory d)
         public
         returns (address hookAddr, address fixedShare, address returnShare)
@@ -78,6 +88,10 @@ contract DeployLPTRX is Script {
         returnShare = address(hook.returnShare());
     }
 
+    /// @notice Post-deploy sanity checks: size, permissions, shares, idle epoch, and pool price.
+    /// @param hook Deployed hook.
+    /// @param d Deployment inputs used for expected values.
+    /// @param key Initialized pool key.
     function _check(LPTRXHook hook, LPTRXParams.Deployment memory d, PoolKey memory key) internal view {
         uint256 size = address(hook).code.length;
         if (size == 0 || size > 24_576) revert HookTooLarge(size);
@@ -102,6 +116,13 @@ contract DeployLPTRX is Script {
 
     error NotPool(address actual);
 
+    /// @notice Assert a share token is wired to this hook/numeraire/side with the expected metadata.
+    /// @param share Share contract to inspect.
+    /// @param hook Expected hook address.
+    /// @param d Deployment package (numeraire + decimals).
+    /// @param side Expected side index (0 Fixed, 1 Return).
+    /// @param name_ Expected ERC-20 name.
+    /// @param symbol_ Expected ERC-20 symbol.
     function _checkShare(
         LPTRXShare share,
         address hook,
@@ -119,6 +140,9 @@ contract DeployLPTRX is Script {
         if (keccak256(bytes(share.symbol())) != keccak256(bytes(symbol_))) revert ShareMisconfigured(address(share));
     }
 
+    /// @notice Console-log deployment addresses and pool id.
+    /// @param hook Deployed hook.
+    /// @param key Initialized pool key.
     function _log(LPTRXHook hook, PoolKey memory key) private view {
         console2.log("Hook", address(hook));
         console2.log("Fixed share", address(hook.fixedShare()));
@@ -128,6 +152,11 @@ contract DeployLPTRX is Script {
         console2.log("No owner, role, or pause is configured; v0.5 has none");
     }
 
+    /// @notice On broadcast, write `deployments/<chainId>/lptrx.json` with addresses and frozen params.
+    /// @param d Deployment inputs.
+    /// @param hook Deployed hook.
+    /// @param key Initialized pool key.
+    /// @param salt CREATE2 salt used for the hook.
     function _record(LPTRXParams.Deployment memory d, LPTRXHook hook, PoolKey memory key, bytes32 salt) private {
         if (!vm.isContext(VmSafe.ForgeContext.ScriptBroadcast) && !vm.isContext(VmSafe.ForgeContext.ScriptResume)) {
             return;

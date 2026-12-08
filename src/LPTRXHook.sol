@@ -130,6 +130,10 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
     error InvalidConfig();
     error Overflow();
     error DonationsDisabled();
+    /// @notice The batch is not the open one (`settleCount`), so it cannot be cancelled.
+    error NotCancelable();
+    /// @notice The caller has nothing pending in that open batch.
+    error NothingToCancel();
 
     // ---------------------------------------------------------------- events
 
@@ -146,6 +150,8 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
     );
     event DepositRequested(Side indexed side, address indexed user, uint256 indexed batch, uint256 assets);
     event RedeemRequested(Side indexed side, address indexed user, uint256 indexed batch, uint256 shares);
+    event DepositCancelled(Side indexed side, address indexed user, uint256 indexed batch, uint256 assets);
+    event RedeemCancelled(Side indexed side, address indexed user, uint256 indexed batch, uint256 shares);
 
     // ------------------------------------------------------------- constants
 
@@ -444,6 +450,51 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
         emit RedeemRequested(side, msg.sender, id, shares);
     }
 
+    /// @notice Cancel the caller's aggregated deposit in the open batch and refund the escrowed numeraire.
+    /// @dev Allowed only while `id` is still `settleCount`. The batch requested-total, side queue, and escrow
+    ///      all decrease by the refunded amount, so a later pro-rata claim does not treat the cancelled
+    ///      numeraire as unfilled. Side NAV and share supply are unchanged. A second cancel, or a cancel
+    ///      from another account, finds a zero balance.
+    /// @param side Fixed or Return.
+    /// @param id Batch id from `DepositRequested`. Must be the open batch.
+    /// @return assets Numeraire returned to the caller.
+    function cancelDeposit(Side side, uint256 id) external nonReentrant returns (uint256 assets) {
+        if (id != vault.ledgers.settleCount) revert NotCancelable();
+        uint256 s = uint256(side);
+        assets = depReq[s][id][msg.sender];
+        if (assets == 0) revert NothingToCancel();
+        delete depReq[s][id][msg.sender];
+        vault.depositQueued[s] -= assets;
+        vault.depRec[s][id].requested -= assets;
+        vault.ledgers.escrow -= assets;
+        emit DepositCancelled(side, msg.sender, id, assets);
+        SafeTransferLib.safeTransfer(NUMERAIRE, msg.sender, assets);
+    }
+
+    /// @notice Cancel the caller's aggregated redeem in the open batch and restore the burned shares.
+    /// @dev `requestRedeem` already folded cure earned up to the burn into `owed` and set `userAcc` to that
+    ///      index. Reminting at that same `userAcc` does not pay the cure again. `accPerShare` changes only
+    ///      inside settlement, which also advances `settleCount`, so a cancellable redeem never observes a
+    ///      later index. `redeemQueued` falls by the same amount minted supply rises, so virtual supply,
+    ///      side NAV, and the global Fixed coupon index stay put. Unminted claim shares are not touched.
+    /// @param side Fixed or Return.
+    /// @param id Batch id from `RedeemRequested`. Must be the open batch.
+    /// @return shares Shares reminted to the caller.
+    function cancelRedeem(Side side, uint256 id) external nonReentrant returns (uint256 shares) {
+        if (id != vault.ledgers.settleCount) revert NotCancelable();
+        uint256 s = uint256(side);
+        shares = redReq[s][id][msg.sender];
+        if (shares == 0) revert NothingToCancel();
+        delete redReq[s][id][msg.sender];
+        vault.redeemQueued[s] -= shares;
+        vault.redRec[s][id].requested -= shares;
+        LPTRXShare token = _share(s);
+        // Snapshot before mint: mint accrues and overwrites `userAcc` with the live accumulator.
+        uint256 index = token.userAcc(msg.sender);
+        token.mint(msg.sender, shares, index);
+        emit RedeemCancelled(side, msg.sender, id, shares);
+    }
+
     /// @notice After batch `id` has settled: mint the shares you are owed and refund any unfilled deposit.
     /// @param side Fixed or Return.
     /// @param id Batch id from `DepositRequested`.
@@ -542,6 +593,48 @@ contract LPTRXHook is BaseHook, IUnlockCallback {
     /// @return Virtual supply used for share pricing.
     function virtualSupplyOf(uint256 side) external view returns (uint256) {
         return _vs(side);
+    }
+
+    /// @notice Open batch id. New requests use it; cancellation is allowed only for this id.
+    /// @return Current `settleCount` (advanced once per successful boundary).
+    function openBatch() external view returns (uint256) {
+        return vault.ledgers.settleCount;
+    }
+
+    /// @notice Numeraire reserved for queued deposits and unpaid claims. Excluded from NAV marks.
+    /// @return Escrow balance in numeraire units.
+    function escrow() external view returns (uint256) {
+        return vault.ledgers.escrow;
+    }
+
+    /// @notice Numeraire still queued to deposit on a side (open batch only; cleared at the boundary).
+    /// @param side 0 = Fixed, 1 = Return.
+    /// @return Queued deposit assets.
+    function depositQueued(uint256 side) external view returns (uint256) {
+        return vault.depositQueued[side];
+    }
+
+    /// @notice Shares still queued to redeem on a side (open batch only; cleared at the boundary).
+    /// @param side 0 = Fixed, 1 = Return.
+    /// @return Queued redeem shares.
+    function redeemQueued(uint256 side) external view returns (uint256) {
+        return vault.redeemQueued[side];
+    }
+
+    /// @notice Aggregate deposit assets recorded for a batch. This is the claim pro-rata denominator.
+    /// @param side 0 = Fixed, 1 = Return.
+    /// @param id Batch id.
+    /// @return Sum of deposit requests that have not been cancelled.
+    function depositRequested(uint256 side, uint256 id) external view returns (uint256) {
+        return vault.depRec[side][id].requested;
+    }
+
+    /// @notice Aggregate redeem shares recorded for a batch. This is the claim pro-rata denominator.
+    /// @param side 0 = Fixed, 1 = Return.
+    /// @param id Batch id.
+    /// @return Sum of redeem requests that have not been cancelled.
+    function redeemRequested(uint256 side, uint256 id) external view returns (uint256) {
+        return vault.redRec[side][id].requested;
     }
 
     /// @notice Fixed-side accrual index (WAD-scaled); grows at the frozen coupon during an active epoch.
